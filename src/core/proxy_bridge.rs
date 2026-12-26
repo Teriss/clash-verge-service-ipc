@@ -137,9 +137,7 @@ mod platform {
 
     fn dll_path() -> Result<PathBuf> {
         let exe = std::env::current_exe().context("failed to determine service executable path")?;
-        let dir = exe
-            .parent()
-            .context("service executable has no parent directory")?;
+        let dir = exe.parent().context("service executable has no parent directory")?;
         Ok(dir.join("ProxyBridgeCore.dll"))
     }
 
@@ -237,11 +235,7 @@ mod platform {
     }
 
     fn c_char_buf_to_string(buf: &[c_char]) -> String {
-        let bytes: Vec<u8> = buf
-            .iter()
-            .take_while(|&&ch| ch != 0)
-            .map(|&ch| ch as u8)
-            .collect();
+        let bytes: Vec<u8> = buf.iter().take_while(|&&ch| ch != 0).map(|&ch| ch as u8).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
@@ -409,10 +403,7 @@ mod platform {
             self.ensure_dll()?;
 
             // Fast path: already running with identical configuration.
-            if self.running
-                && self.applied_endpoints == request.endpoints
-                && self.applied_rules == active_user_rules
-            {
+            if self.running && self.applied_endpoints == request.endpoints && self.applied_rules == active_user_rules {
                 self.enabled = true;
                 self.last_error = None;
                 return Ok(self.status_snapshot());
