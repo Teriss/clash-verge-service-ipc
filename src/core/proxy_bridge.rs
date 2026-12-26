@@ -1,6 +1,6 @@
 use crate::core::structure::{
     AppProxyAction, AppProxyEndpoint, AppProxyFlow, AppProxyProtocol, AppProxyRuleSpec, AppProxyStatus,
-    AppProxySyncRequest,
+    AppProxySyncRequest, DEFAULT_APP_PROXY_RELAY_TCP_PORT, DEFAULT_APP_PROXY_RELAY_UDP_PORT,
 };
 use anyhow::Result;
 
@@ -104,6 +104,7 @@ mod platform {
     type FnSetEnabled = unsafe extern "C" fn(enable: WinBool);
     type FnSetTrafficLoggingEnabled = unsafe extern "C" fn(enable: WinBool);
     type FnGetFlows = unsafe extern "C" fn(out: *mut PbFlow, max: u32) -> u32;
+    type FnSetRelayPorts = unsafe extern "C" fn(tcp_port: u16, udp_port: u16) -> WinBool;
     type FnStart = unsafe extern "C" fn() -> WinBool;
     type FnStop = unsafe extern "C" fn() -> WinBool;
 
@@ -116,6 +117,7 @@ mod platform {
         set_enabled: FnSetEnabled,
         set_traffic_logging_enabled: FnSetTrafficLoggingEnabled,
         get_flows: Option<FnGetFlows>,
+        set_relay_ports: Option<FnSetRelayPorts>,
         start: FnStart,
         stop: FnStop,
     }
@@ -184,6 +186,7 @@ mod platform {
                     let set_enabled = load_symbol(module, b"ProxyBridge_SetEnabled\0")?;
                     let set_traffic_logging_enabled = load_symbol(module, b"ProxyBridge_SetTrafficLoggingEnabled\0")?;
                     let get_flows = load_symbol(module, b"ProxyBridge_GetFlows\0").ok();
+                    let set_relay_ports = load_symbol(module, b"ProxyBridge_SetRelayPorts\0").ok();
                     let start = load_symbol(module, b"ProxyBridge_Start\0")?;
                     let stop = load_symbol(module, b"ProxyBridge_Stop\0")?;
                     Ok(Self {
@@ -195,6 +198,7 @@ mod platform {
                         set_enabled,
                         set_traffic_logging_enabled,
                         get_flows,
+                        set_relay_ports,
                         start,
                         stop,
                     })
@@ -208,7 +212,6 @@ mod platform {
         }
     }
 
-    #[derive(Default)]
     struct EngineState {
         dll: Option<ProxyBridgeDll>,
         running: bool,
@@ -218,7 +221,27 @@ mod platform {
         rule_ids: Vec<u32>,
         applied_endpoints: Vec<AppProxyEndpoint>,
         applied_rules: Vec<AppProxyRuleSpec>,
+        applied_relay_tcp_port: u16,
+        applied_relay_udp_port: u16,
         last_error: Option<String>,
+    }
+
+    impl Default for EngineState {
+        fn default() -> Self {
+            Self {
+                dll: None,
+                running: false,
+                enabled: false,
+                endpoint_ids: HashMap::new(),
+                proxy_config_ids: Vec::new(),
+                rule_ids: Vec::new(),
+                applied_endpoints: Vec::new(),
+                applied_rules: Vec::new(),
+                applied_relay_tcp_port: DEFAULT_APP_PROXY_RELAY_TCP_PORT,
+                applied_relay_udp_port: DEFAULT_APP_PROXY_RELAY_UDP_PORT,
+                last_error: None,
+            }
+        }
     }
 
     static ENGINE: Lazy<Mutex<EngineState>> = Lazy::new(|| Mutex::new(EngineState::default()));
@@ -379,6 +402,23 @@ mod platform {
             Ok(installed_user_rules)
         }
 
+        fn check_relay_ports_free(tcp_port: u16, udp_port: u16) -> Result<()> {
+            if tcp_port < 1024 || udp_port < 1024 || tcp_port == udp_port {
+                bail!("Invalid ProxyBridge relay ports TCP:{tcp_port} / UDP:{udp_port} (must be >= 1024 and distinct)");
+            }
+            if let Err(err) = std::net::TcpListener::bind(("0.0.0.0", tcp_port)) {
+                bail!(
+                    "ProxyBridge TCP relay port {tcp_port} is already in use ({err}). Change the relay port in App Proxy settings or stop the conflicting program (e.g. standalone ProxyBridgeSvc)."
+                );
+            }
+            if let Err(err) = std::net::UdpSocket::bind(("0.0.0.0", udp_port)) {
+                bail!(
+                    "ProxyBridge UDP relay port {udp_port} is already in use ({err}). Change the relay port in App Proxy settings or stop the conflicting program."
+                );
+            }
+            Ok(())
+        }
+
         fn sync(&mut self, request: AppProxySyncRequest) -> Result<AppProxyStatus> {
             let active_user_rules: Vec<AppProxyRuleSpec> = request
                 .rules
@@ -387,8 +427,21 @@ mod platform {
                 .cloned()
                 .collect();
 
+            let relay_tcp_port = if request.relay_tcp_port >= 1024 {
+                request.relay_tcp_port
+            } else {
+                DEFAULT_APP_PROXY_RELAY_TCP_PORT
+            };
+            let relay_udp_port = if request.relay_udp_port >= 1024 {
+                request.relay_udp_port
+            } else {
+                DEFAULT_APP_PROXY_RELAY_UDP_PORT
+            };
+
             if !request.enabled || active_user_rules.is_empty() {
                 self.stop_engine();
+                self.applied_relay_tcp_port = relay_tcp_port;
+                self.applied_relay_udp_port = relay_udp_port;
                 self.last_error = None;
                 return Ok(self.status_snapshot());
             }
@@ -402,15 +455,22 @@ mod platform {
 
             self.ensure_dll()?;
 
+            let ports_unchanged =
+                self.applied_relay_tcp_port == relay_tcp_port && self.applied_relay_udp_port == relay_udp_port;
+
             // Fast path: already running with identical configuration.
-            if self.running && self.applied_endpoints == request.endpoints && self.applied_rules == active_user_rules {
+            if self.running
+                && ports_unchanged
+                && self.applied_endpoints == request.endpoints
+                && self.applied_rules == active_user_rules
+            {
                 self.enabled = true;
                 self.last_error = None;
                 return Ok(self.status_snapshot());
             }
 
-            // Live rule-only update when endpoints have not changed.
-            if self.running && self.applied_endpoints == request.endpoints {
+            // Live rule-only update when endpoints and relay ports have not changed.
+            if self.running && ports_unchanged && self.applied_endpoints == request.endpoints {
                 self.clear_rules();
                 if let Err(error) = self.install_rules(&active_user_rules) {
                     self.last_error = Some(error.to_string());
@@ -423,15 +483,46 @@ mod platform {
                 self.enabled = true;
                 self.last_error = None;
                 info!(
-                    "ProxyBridge rules hot-reloaded ({} endpoints, {} rules)",
+                    "ProxyBridge rules hot-reloaded ({} endpoints, {} rules, relay TCP:{}/UDP:{})",
                     self.applied_endpoints.len(),
-                    self.applied_rules.len()
+                    self.applied_rules.len(),
+                    relay_tcp_port,
+                    relay_udp_port
                 );
                 return Ok(self.status_snapshot());
             }
 
-            // Full reconfigure: stop WinDivert, rebuild proxy endpoints & rules, and start.
+            // Full reconfigure: stop WinDivert, validate/apply relay ports, rebuild endpoints & rules, and start.
             self.stop_engine();
+
+            if let Err(error) = Self::check_relay_ports_free(relay_tcp_port, relay_udp_port) {
+                self.last_error = Some(error.to_string());
+                warn!("{error}");
+                return Err(error);
+            }
+
+            {
+                let dll = self.dll.as_ref().context("ProxyBridge DLL is not loaded")?;
+                match dll.set_relay_ports {
+                    Some(set_ports) => {
+                        if unsafe { set_ports(relay_tcp_port, relay_udp_port) } == 0 {
+                            let err = anyhow!(
+                                "ProxyBridge_SetRelayPorts failed for TCP:{relay_tcp_port} / UDP:{relay_udp_port}"
+                            );
+                            self.last_error = Some(err.to_string());
+                            return Err(err);
+                        }
+                    }
+                    None if relay_tcp_port != 34_010 || relay_udp_port != 34_011 => {
+                        let err = anyhow!(
+                            "Installed ProxyBridgeCore.dll does not support custom relay ports; reinstall/update Clash Verge Service"
+                        );
+                        self.last_error = Some(err.to_string());
+                        return Err(err);
+                    }
+                    None => {}
+                }
+            }
 
             for endpoint in &request.endpoints {
                 if endpoint.port == 0 || endpoint.host.trim().is_empty() {
@@ -503,11 +594,15 @@ mod platform {
             self.enabled = true;
             self.applied_endpoints = request.endpoints;
             self.applied_rules = active_user_rules;
+            self.applied_relay_tcp_port = relay_tcp_port;
+            self.applied_relay_udp_port = relay_udp_port;
             self.last_error = None;
             info!(
-                "ProxyBridge engine started ({} endpoints, {} rules)",
+                "ProxyBridge engine started ({} endpoints, {} rules, relay TCP:{}/UDP:{})",
                 self.applied_endpoints.len(),
-                self.applied_rules.len()
+                self.applied_rules.len(),
+                relay_tcp_port,
+                relay_udp_port
             );
             Ok(self.status_snapshot())
         }
@@ -520,6 +615,8 @@ mod platform {
                 enabled: self.enabled,
                 active_endpoints: self.applied_endpoints.len(),
                 active_rules: self.applied_rules.len(),
+                relay_tcp_port: self.applied_relay_tcp_port,
+                relay_udp_port: self.applied_relay_udp_port,
                 last_error: self.last_error.clone(),
             }
         }

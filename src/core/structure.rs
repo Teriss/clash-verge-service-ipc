@@ -294,24 +294,70 @@ pub struct AppProxyRuleSpec {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub const DEFAULT_APP_PROXY_RELAY_TCP_PORT: u16 = 34_020;
+pub const DEFAULT_APP_PROXY_RELAY_UDP_PORT: u16 = 34_021;
+
+const fn default_relay_tcp_port() -> u16 {
+    DEFAULT_APP_PROXY_RELAY_TCP_PORT
+}
+
+const fn default_relay_udp_port() -> u16 {
+    DEFAULT_APP_PROXY_RELAY_UDP_PORT
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppProxySyncRequest {
     pub enabled: bool,
     #[serde(default)]
     pub endpoints: Vec<AppProxyEndpoint>,
     #[serde(default)]
     pub rules: Vec<AppProxyRuleSpec>,
+    #[serde(default = "default_relay_tcp_port")]
+    pub relay_tcp_port: u16,
+    #[serde(default = "default_relay_udp_port")]
+    pub relay_udp_port: u16,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl Default for AppProxySyncRequest {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoints: Vec::new(),
+            rules: Vec::new(),
+            relay_tcp_port: DEFAULT_APP_PROXY_RELAY_TCP_PORT,
+            relay_udp_port: DEFAULT_APP_PROXY_RELAY_UDP_PORT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppProxyStatus {
     pub available: bool,
     pub running: bool,
     pub enabled: bool,
     pub active_endpoints: usize,
     pub active_rules: usize,
+    #[serde(default = "default_relay_tcp_port")]
+    pub relay_tcp_port: u16,
+    #[serde(default = "default_relay_udp_port")]
+    pub relay_udp_port: u16,
     #[serde(default)]
     pub last_error: Option<String>,
+}
+
+impl Default for AppProxyStatus {
+    fn default() -> Self {
+        Self {
+            available: false,
+            running: false,
+            enabled: false,
+            active_endpoints: 0,
+            active_rules: 0,
+            relay_tcp_port: DEFAULT_APP_PROXY_RELAY_TCP_PORT,
+            relay_udp_port: DEFAULT_APP_PROXY_RELAY_UDP_PORT,
+            last_error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
