@@ -15,9 +15,9 @@ use crate::core::status::service_status_snapshot;
 use crate::core::structure::{OwnerSessionProof, Response, ServiceLifecycleState};
 use crate::core::validate_proxy_config;
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IpcCommand, MIN_SUPPORTED_CLIENT_REVISION, MacosProxyConfig,
-    OwnerSessionHandle, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileRequest,
-    SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult, WriterConfig,
+    AppProxySyncRequest, AuthenticatedRequest, AuthenticatedSessionRequest, IpcCommand, MIN_SUPPORTED_CLIENT_REVISION,
+    MacosProxyConfig, OwnerSessionHandle, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle,
+    RuntimeFileRequest, SERVICE_PROTOCOL_HEADER, StartClashRequest, StartClashResult, WriterConfig,
 };
 use anyhow::{Context as _, Result as AnyResult, anyhow};
 use http::StatusCode;
@@ -114,6 +114,9 @@ impl OwnerProxyTransition for StartOwnerTransition<'_> {
     }
 
     async fn stop_previous_core(&mut self) -> AnyResult<()> {
+        if let Err(error) = crate::core::proxy_bridge::stop_app_proxy().await {
+            warn!("Failed to stop ProxyBridge before owner switch: {error:#}");
+        }
         let kill_by = sigkill_deadline(self.handler_deadline, TAKEOVER_RESERVE);
         CORE_MANAGER.lock().await.stop_core_by(kill_by).await?;
         if let Some(previous_owner) = self.previous_owner.as_ref() {
@@ -364,6 +367,9 @@ pub async fn stop_ipc_server() -> Result<()> {
     }
 
     drain_owner_operations().await;
+    if let Err(error) = crate::core::proxy_bridge::stop_app_proxy().await {
+        warn!("Failed to stop ProxyBridge during IPC shutdown: {error:#}");
+    }
     let core_result = CORE_MANAGER
         .lock()
         .await
@@ -819,6 +825,9 @@ fn create_ipc_router() -> Result<Router> {
                 if let Err(error) = clear_proxy_with_direct_compensation().await {
                     return service_error(error);
                 }
+                if let Err(error) = crate::core::proxy_bridge::stop_app_proxy().await {
+                    warn!("Failed to stop ProxyBridge during StopClash: {error:#}");
+                }
                 let kill_by = sigkill_deadline(handler_deadline, STOP_RESERVE);
                 match CORE_MANAGER.lock().await.stop_core_by(kill_by).await {
                     Ok(_) => info!("Core stopped successfully"),
@@ -927,6 +936,57 @@ fn create_ipc_router() -> Result<Router> {
                 }
             })
             .await
+        })
+        .put(IpcCommand::SyncAppProxy.as_ref(), |ctx| async move {
+            trace!("Received SyncAppProxy command");
+            let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<AppProxySyncRequest>>(&ctx)
+            {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            run_owner_mutation(async move {
+                if let Err(error) = require_active_session(&owner, &request.session).await {
+                    return service_error(error);
+                }
+                match crate::core::proxy_bridge::sync_app_proxy(request.payload).await {
+                    Ok(status) => ok_json(status),
+                    Err(error) => service_error(ServiceError::app_proxy_error(format!("{error:#}"))),
+                }
+            })
+            .await
+        })
+        .delete(IpcCommand::StopAppProxy.as_ref(), |ctx| async move {
+            trace!("Received StopAppProxy command");
+            let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            run_owner_mutation(async move {
+                if let Err(error) = require_active_session(&owner, &request.session).await {
+                    return service_error(error);
+                }
+                match crate::core::proxy_bridge::stop_app_proxy().await {
+                    Ok(status) => ok_json(status),
+                    Err(error) => service_error(ServiceError::app_proxy_error(format!("{error:#}"))),
+                }
+            })
+            .await
+        })
+        .get(IpcCommand::GetAppProxyStatus.as_ref(), |ctx| async move {
+            trace!("Received GetAppProxyStatus command");
+            let (_request, _owner) = match authenticate_request::<AuthenticatedRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            ok_json(crate::core::proxy_bridge::app_proxy_status())
+        })
+        .get(IpcCommand::GetAppProxyFlows.as_ref(), |ctx| async move {
+            trace!("Received GetAppProxyFlows command");
+            let (_request, _owner) = match authenticate_request::<AuthenticatedRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            ok_json(crate::core::proxy_bridge::app_proxy_flows())
         });
     Ok(router)
 }

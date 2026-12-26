@@ -922,6 +922,44 @@ fn install_openrc_service(target: &Path, group: &str, debug: bool) -> Result<(),
     run_command("rc-service", &[clash_verge_service_ipc::SERVICE_SLUG, "restart"], debug)
 }
 
+/// Windows-only ProxyBridge/WinDivert runtime files installed beside `clash-verge-service.exe`.
+#[cfg(windows)]
+const BUNDLED_PROXY_BRIDGE_FILES: [&str; 3] = ["ProxyBridgeCore.dll", "WinDivert.dll", "WinDivert64.sys"];
+
+#[cfg(windows)]
+fn install_bundled_proxy_bridge_files(install_dir: &Path) -> Result<(), Error> {
+    let installer = std::env::current_exe().context("failed to locate the running installer")?;
+    let Some(source_dir) = installer.parent() else {
+        return Ok(());
+    };
+    for name in BUNDLED_PROXY_BRIDGE_FILES {
+        let source = source_dir.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        let target = install_dir.join(name);
+        let source_hash = sha256(&source)?;
+        if let Ok(existing) = std::fs::symlink_metadata(&target)
+            && existing.is_file()
+            && sha256(&target).is_ok_and(|hash| hash == source_hash)
+        {
+            continue;
+        }
+        let staged = stage_binary(&source, &target)?;
+        if let Err(error) = publish_staged_binary(&staged, &target) {
+            let _ = std::fs::remove_file(&staged);
+            if target.is_file() {
+                eprintln!("Kept existing ProxyBridge asset {}: {error:#}", target.display());
+            } else {
+                return Err(error.context(format!("failed to install ProxyBridge asset {name}")));
+            }
+        } else {
+            println!("Installed ProxyBridge asset {}", target.display());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     use platform_lib::{
@@ -994,6 +1032,7 @@ fn main() -> anyhow::Result<()> {
                     &clash_verge_service_ipc::service_paths()?.core_dir(),
                 )?
             {
+                install_bundled_proxy_bridge_files(&install_dir)?;
                 service.start(&Vec::<&OsStr>::new())?;
                 wait_for_service_ready()?;
                 remove_ordinary_file_if_exists(&staged)?;
@@ -1025,6 +1064,7 @@ fn main() -> anyhow::Result<()> {
             shared::repair_active_owner_state()?;
             install_service_cores(&options.cores)?;
             publish_staged_binary(&staged, &target)?;
+            install_bundled_proxy_bridge_files(&install_dir)?;
             service.change_config(&service_info)?;
             configure_windows_service_recovery(&service)?;
             service.start(&Vec::<&OsStr>::new())?;
@@ -1038,6 +1078,7 @@ fn main() -> anyhow::Result<()> {
     shared::repair_active_owner_state()?;
     install_service_cores(&options.cores)?;
     publish_staged_binary(&staged, &target)?;
+    install_bundled_proxy_bridge_files(&install_dir)?;
     let start_access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
     let service = service_manager.create_service(&service_info, start_access)?;
 

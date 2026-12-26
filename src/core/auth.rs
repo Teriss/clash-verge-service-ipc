@@ -61,6 +61,10 @@ impl ServiceError {
     pub(crate) fn proxy_apply_failed(message: impl Into<String>) -> Self {
         Self::new(ServiceErrorCode::ProxyApplyFailed, message)
     }
+
+    pub(crate) fn app_proxy_error(message: impl Into<String>) -> Self {
+        Self::new(ServiceErrorCode::AppProxyError, message)
+    }
 }
 
 impl fmt::Display for ServiceError {

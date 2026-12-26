@@ -72,6 +72,11 @@ impl ProtocolInfo {
         self.protocol.epoch == ProtocolVersion::current().epoch
             && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_RUNTIME_GEO_READ
     }
+
+    pub const fn supports_app_proxy(&self) -> bool {
+        self.protocol.epoch == ProtocolVersion::current().epoch
+            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_APP_PROXY
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +236,98 @@ pub enum ServiceErrorCode {
     ProxyClearFailed = 1010,
     ProxyApplyFailed = 1011,
     AppDataRootNotOwned = 1012,
+    AppProxyError = 1013,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppProxyProtocol {
+    Tcp,
+    Udp,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppProxyAction {
+    Proxy,
+    Direct,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProxyEndpoint {
+    /// Logical endpoint identifier referenced by rules (e.g. "default" or "node:HK-01").
+    pub id: String,
+    /// "socks5" or "http".
+    pub proxy_type: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default = "default_true")]
+    pub send_domain_to_proxy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProxyRuleSpec {
+    pub process_name: String,
+    #[serde(default)]
+    pub target_hosts: Option<String>,
+    #[serde(default)]
+    pub target_ports: Option<String>,
+    #[serde(default)]
+    pub target_domains: Option<String>,
+    pub protocol: AppProxyProtocol,
+    pub action: AppProxyAction,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    #[serde(default)]
+    pub localhost_via_proxy: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProxySyncRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub endpoints: Vec<AppProxyEndpoint>,
+    #[serde(default)]
+    pub rules: Vec<AppProxyRuleSpec>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProxyStatus {
+    pub available: bool,
+    pub running: bool,
+    pub enabled: bool,
+    pub active_endpoints: usize,
+    pub active_rules: usize,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProxyFlow {
+    pub id: u64,
+    pub pid: u32,
+    pub proxy_config_id: u32,
+    pub rule_id: u32,
+    pub age_ms: u32,
+    pub sent: u64,
+    pub received: u64,
+    pub port: u16,
+    pub is_udp: bool,
+    pub is_ipv6: bool,
+    pub process_name: String,
+    pub host: String,
 }
 
 pub fn owner_key(identity: &OwnerIdentity) -> String {

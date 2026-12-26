@@ -17,10 +17,10 @@ use tokio::{sync::Mutex, task::JoinHandle};
 mod windows_identity;
 
 use crate::{
-    AuthenticatedRequest, AuthenticatedSessionRequest, IPC_AUTH_EXPECT, IPC_PATH, IpcCommand,
-    MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials, OwnerSessionProof, ProtocolInfo,
-    ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome, RuntimeFileRequest, ServiceStatusSnapshot,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
+    AppProxyFlow, AppProxyStatus, AppProxySyncRequest, AuthenticatedRequest, AuthenticatedSessionRequest,
+    IPC_AUTH_EXPECT, IPC_PATH, IpcCommand, MIN_REQUIRED_SERVICE_REVISION, MacosProxyConfig, OwnerCredentials,
+    OwnerSessionProof, ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RuntimeBundle, RuntimeFileOutcome,
+    RuntimeFileRequest, ServiceStatusSnapshot, StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
     core::structure::{JsonConvert, Response},
 };
 
@@ -352,6 +352,45 @@ pub async fn set_system_proxy(
         None,
     )
     .await
+}
+
+pub async fn sync_app_proxy(
+    credentials: &OwnerCredentials,
+    session: &OwnerSessionProof,
+    body: &AppProxySyncRequest,
+) -> Result<Response<AppProxyStatus>> {
+    protected_call(
+        Verb::Put,
+        IpcCommand::SyncAppProxy,
+        credentials,
+        Some(session),
+        body.clone(),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
+pub async fn stop_app_proxy(
+    credentials: &OwnerCredentials,
+    session: &OwnerSessionProof,
+) -> Result<Response<AppProxyStatus>> {
+    protected_call(
+        Verb::Delete,
+        IpcCommand::StopAppProxy,
+        credentials,
+        Some(session),
+        (),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
+pub async fn get_app_proxy_status(credentials: &OwnerCredentials) -> Result<Response<AppProxyStatus>> {
+    protected_call(Verb::Get, IpcCommand::GetAppProxyStatus, credentials, None, (), None).await
+}
+
+pub async fn get_app_proxy_flows(credentials: &OwnerCredentials) -> Result<Response<Vec<AppProxyFlow>>> {
+    protected_call(Verb::Get, IpcCommand::GetAppProxyFlows, credentials, None, (), None).await
 }
 
 /// Inspects approved cores and global occupancy without exposing another owner's session.
