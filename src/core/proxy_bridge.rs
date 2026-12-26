@@ -103,10 +103,27 @@ mod platform {
     type FnDeleteRule = unsafe extern "C" fn(rule_id: u32) -> WinBool;
     type FnSetEnabled = unsafe extern "C" fn(enable: WinBool);
     type FnSetTrafficLoggingEnabled = unsafe extern "C" fn(enable: WinBool);
+    type FnLogCallback = unsafe extern "C" fn(message: *const c_char);
+    type FnSetLogCallback = unsafe extern "C" fn(callback: Option<FnLogCallback>);
     type FnGetFlows = unsafe extern "C" fn(out: *mut PbFlow, max: u32) -> u32;
     type FnSetRelayPorts = unsafe extern "C" fn(tcp_port: u16, udp_port: u16) -> WinBool;
     type FnStart = unsafe extern "C" fn() -> WinBool;
     type FnStop = unsafe extern "C" fn() -> WinBool;
+
+    static LAST_DLL_ERROR: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+
+    unsafe extern "C" fn on_proxy_bridge_log(message: *const c_char) {
+        if message.is_null() {
+            return;
+        }
+        let text = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        if text.contains("Failed") || text.contains("failed") || text.contains("Error") || text.contains("error") {
+            warn!("ProxyBridgeCore: {text}");
+            *LAST_DLL_ERROR.lock() = Some(text);
+        } else {
+            info!("ProxyBridgeCore: {text}");
+        }
+    }
 
     struct ProxyBridgeDll {
         module: HMODULE,
@@ -116,6 +133,7 @@ mod platform {
         delete_rule: FnDeleteRule,
         set_enabled: FnSetEnabled,
         set_traffic_logging_enabled: FnSetTrafficLoggingEnabled,
+        set_log_callback: Option<FnSetLogCallback>,
         get_flows: Option<FnGetFlows>,
         set_relay_ports: Option<FnSetRelayPorts>,
         start: FnStart,
@@ -130,6 +148,9 @@ mod platform {
         fn drop(&mut self) {
             if !self.module.is_null() {
                 unsafe {
+                    if let Some(cb_setter) = self.set_log_callback {
+                        cb_setter(None);
+                    }
                     (self.stop)();
                     FreeLibrary(self.module);
                 }
@@ -185,10 +206,15 @@ mod platform {
                     let delete_rule = load_symbol(module, b"ProxyBridge_DeleteRule\0")?;
                     let set_enabled = load_symbol(module, b"ProxyBridge_SetEnabled\0")?;
                     let set_traffic_logging_enabled = load_symbol(module, b"ProxyBridge_SetTrafficLoggingEnabled\0")?;
+                    let set_log_callback =
+                        load_symbol::<FnSetLogCallback>(module, b"ProxyBridge_SetLogCallback\0").ok();
                     let get_flows = load_symbol(module, b"ProxyBridge_GetFlows\0").ok();
                     let set_relay_ports = load_symbol(module, b"ProxyBridge_SetRelayPorts\0").ok();
                     let start = load_symbol(module, b"ProxyBridge_Start\0")?;
                     let stop = load_symbol(module, b"ProxyBridge_Stop\0")?;
+                    if let Some(cb_setter) = set_log_callback {
+                        cb_setter(Some(on_proxy_bridge_log));
+                    }
                     Ok(Self {
                         module,
                         add_proxy_config,
@@ -197,6 +223,7 @@ mod platform {
                         delete_rule,
                         set_enabled,
                         set_traffic_logging_enabled,
+                        set_log_callback,
                         get_flows,
                         set_relay_ports,
                         start,
@@ -570,6 +597,7 @@ mod platform {
                 return Err(error);
             }
 
+            *LAST_DLL_ERROR.lock() = None;
             let started = {
                 let dll = self.dll.as_ref().context("ProxyBridge DLL is not loaded")?;
                 unsafe {
@@ -582,9 +610,13 @@ mod platform {
             if !started {
                 self.clear_rules();
                 self.clear_endpoints();
-                let err = anyhow!(
-                    "ProxyBridge_Start failed (verify WinDivert.dll and WinDivert64.sys are present beside clash-verge-service.exe)"
-                );
+                let detail = LAST_DLL_ERROR.lock().clone();
+                let err = match detail {
+                    Some(msg) => anyhow!("ProxyBridge_Start failed: {msg}"),
+                    None => anyhow!(
+                        "ProxyBridge_Start failed (verify WinDivert.dll and WinDivert64.sys are present beside clash-verge-service.exe)"
+                    ),
+                };
                 self.last_error = Some(err.to_string());
                 warn!("{err}");
                 return Err(err);
