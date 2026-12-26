@@ -89,6 +89,15 @@ mod platform {
         password: *const c_char,
         send_domain_to_proxy: WinBool,
     ) -> u32;
+    type FnEditProxyConfig = unsafe extern "C" fn(
+        config_id: u32,
+        proxy_type: c_int,
+        proxy_ip: *const c_char,
+        proxy_port: u16,
+        username: *const c_char,
+        password: *const c_char,
+        send_domain_to_proxy: WinBool,
+    ) -> WinBool;
     type FnDeleteProxyConfig = unsafe extern "C" fn(config_id: u32) -> WinBool;
     type FnAddRule = unsafe extern "C" fn(
         process_name: *const c_char,
@@ -128,6 +137,7 @@ mod platform {
     struct ProxyBridgeDll {
         module: HMODULE,
         add_proxy_config: FnAddProxyConfig,
+        edit_proxy_config: Option<FnEditProxyConfig>,
         delete_proxy_config: FnDeleteProxyConfig,
         add_rule: FnAddRule,
         delete_rule: FnDeleteRule,
@@ -201,6 +211,8 @@ mod platform {
             let load_result = (|| -> Result<Self> {
                 unsafe {
                     let add_proxy_config = load_symbol(module, b"ProxyBridge_AddProxyConfig\0")?;
+                    let edit_proxy_config =
+                        load_symbol::<FnEditProxyConfig>(module, b"ProxyBridge_EditProxyConfig\0").ok();
                     let delete_proxy_config = load_symbol(module, b"ProxyBridge_DeleteProxyConfig\0")?;
                     let add_rule = load_symbol(module, b"ProxyBridge_AddRule\0")?;
                     let delete_rule = load_symbol(module, b"ProxyBridge_DeleteRule\0")?;
@@ -218,6 +230,7 @@ mod platform {
                     Ok(Self {
                         module,
                         add_proxy_config,
+                        edit_proxy_config,
                         delete_proxy_config,
                         add_rule,
                         delete_rule,
@@ -241,9 +254,11 @@ mod platform {
 
     struct EngineState {
         dll: Option<ProxyBridgeDll>,
-        running: bool,
+        driver_running: bool,
         enabled: bool,
+        udp_relay_started: bool,
         endpoint_ids: HashMap<String, u32>,
+        endpoint_configs: HashMap<String, (u32, AppProxyEndpoint)>,
         proxy_config_ids: Vec<u32>,
         rule_ids: Vec<u32>,
         applied_endpoints: Vec<AppProxyEndpoint>,
@@ -257,9 +272,11 @@ mod platform {
         fn default() -> Self {
             Self {
                 dll: None,
-                running: false,
+                driver_running: false,
                 enabled: false,
+                udp_relay_started: false,
                 endpoint_ids: HashMap::new(),
+                endpoint_configs: HashMap::new(),
                 proxy_config_ids: Vec::new(),
                 rule_ids: Vec::new(),
                 applied_endpoints: Vec::new(),
@@ -328,17 +345,19 @@ mod platform {
                 self.proxy_config_ids.clear();
             }
             self.endpoint_ids.clear();
+            self.endpoint_configs.clear();
         }
 
         fn stop_engine(&mut self) {
-            if self.running {
+            if self.driver_running {
                 if let Some(dll) = &self.dll {
                     unsafe {
                         (dll.set_enabled)(0);
                         (dll.stop)();
                     }
                 }
-                self.running = false;
+                self.driver_running = false;
+                self.udp_relay_started = false;
                 info!("ProxyBridge engine stopped");
             }
             self.clear_rules();
@@ -346,6 +365,100 @@ mod platform {
             self.applied_endpoints.clear();
             self.applied_rules.clear();
             self.enabled = false;
+        }
+
+        fn pause_engine(&mut self) {
+            if self.driver_running {
+                if let Some(dll) = &self.dll {
+                    unsafe {
+                        (dll.set_enabled)(0);
+                    }
+                }
+                self.clear_rules();
+                self.applied_rules.clear();
+                self.enabled = false;
+                info!("ProxyBridge paused (WinDivert kept warm for instant hot-resume)");
+            } else {
+                self.clear_rules();
+                self.applied_rules.clear();
+                self.enabled = false;
+            }
+        }
+
+        fn parse_proxy_type(endpoint: &AppProxyEndpoint) -> Result<c_int> {
+            match endpoint.proxy_type.to_ascii_lowercase().as_str() {
+                "http" => Ok(PROXY_TYPE_HTTP),
+                "socks5" | "socks" => Ok(PROXY_TYPE_SOCKS5),
+                other => bail!("unsupported proxy_type '{other}' for endpoint '{}'", endpoint.id),
+            }
+        }
+
+        fn upsert_endpoint(&mut self, endpoint: &AppProxyEndpoint) -> Result<()> {
+            if endpoint.port == 0 || endpoint.host.trim().is_empty() {
+                bail!("invalid proxy endpoint '{}': empty host or port 0", endpoint.id);
+            }
+            let proxy_type = Self::parse_proxy_type(endpoint)?;
+            let host_c = to_cstring(endpoint.host.trim(), "endpoint host")?;
+            let user_c = optional_cstring(endpoint.username.as_deref(), "endpoint username")?;
+            let pass_c = optional_cstring(endpoint.password.as_deref(), "endpoint password")?;
+            let send_domain = if endpoint.send_domain_to_proxy { 1 } else { 0 };
+
+            if let Some((existing_id, prev_ep)) = self.endpoint_configs.get(&endpoint.id).cloned() {
+                if prev_ep == *endpoint {
+                    return Ok(());
+                }
+                let dll = self.dll.as_ref().context("ProxyBridge DLL is not loaded")?;
+                let edit_fn = dll
+                    .edit_proxy_config
+                    .context("ProxyBridge_EditProxyConfig is not exported by installed DLL")?;
+                let ok = unsafe {
+                    edit_fn(
+                        existing_id,
+                        proxy_type,
+                        host_c.as_ptr(),
+                        endpoint.port,
+                        user_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        pass_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                        send_domain,
+                    ) != 0
+                };
+                if !ok {
+                    bail!(
+                        "ProxyBridge_EditProxyConfig failed for '{}' ({}:{})",
+                        endpoint.id,
+                        endpoint.host,
+                        endpoint.port
+                    );
+                }
+                self.endpoint_configs
+                    .insert(endpoint.id.clone(), (existing_id, endpoint.clone()));
+                return Ok(());
+            }
+
+            let dll = self.dll.as_ref().context("ProxyBridge DLL is not loaded")?;
+            let config_id = unsafe {
+                (dll.add_proxy_config)(
+                    proxy_type,
+                    host_c.as_ptr(),
+                    endpoint.port,
+                    user_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    pass_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                    send_domain,
+                )
+            };
+            if config_id == 0 {
+                bail!(
+                    "ProxyBridge_AddProxyConfig failed for '{}' ({}:{})",
+                    endpoint.id,
+                    endpoint.host,
+                    endpoint.port
+                );
+            }
+            self.proxy_config_ids.push(config_id);
+            self.endpoint_ids.insert(endpoint.id.clone(), config_id);
+            self.endpoint_configs
+                .insert(endpoint.id.clone(), (config_id, endpoint.clone()));
+            Ok(())
         }
 
         fn install_rules(&mut self, rules: &[AppProxyRuleSpec]) -> Result<usize> {
@@ -466,9 +579,13 @@ mod platform {
             };
 
             if !request.enabled || active_user_rules.is_empty() {
-                self.stop_engine();
-                self.applied_relay_tcp_port = relay_tcp_port;
-                self.applied_relay_udp_port = relay_udp_port;
+                // Pause in-place (like upstream ProxyBridge_SetEnabled(FALSE)) so toggling Off -> On
+                // never tears down and reloads the WinDivert kernel driver.
+                self.pause_engine();
+                if !self.driver_running {
+                    self.applied_relay_tcp_port = relay_tcp_port;
+                    self.applied_relay_udp_port = relay_udp_port;
+                }
                 self.last_error = None;
                 return Ok(self.status_snapshot());
             }
@@ -484,33 +601,77 @@ mod platform {
 
             let ports_unchanged =
                 self.applied_relay_tcp_port == relay_tcp_port && self.applied_relay_udp_port == relay_udp_port;
+            let has_socks5 = request
+                .endpoints
+                .iter()
+                .any(|ep| matches!(ep.proxy_type.to_ascii_lowercase().as_str(), "socks5" | "socks"));
+            let needs_udp_restart = has_socks5 && !self.udp_relay_started;
 
-            // Fast path: already running with identical configuration.
-            if self.running
+            // Fast path: already active with identical configuration.
+            if self.driver_running
+                && self.enabled
                 && ports_unchanged
                 && self.applied_endpoints == request.endpoints
                 && self.applied_rules == active_user_rules
             {
-                self.enabled = true;
                 self.last_error = None;
                 return Ok(self.status_snapshot());
             }
 
-            // Live rule-only update when endpoints and relay ports have not changed.
-            if self.running && ports_unchanged && self.applied_endpoints == request.endpoints {
+            // Live hot-update path: keep WinDivert running while updating endpoints, rules, and enabled state.
+            let new_endpoint_count = request
+                .endpoints
+                .iter()
+                .filter(|ep| !self.endpoint_configs.contains_key(&ep.id))
+                .count();
+            let existing_endpoint_changed = request
+                .endpoints
+                .iter()
+                .any(|ep| self.endpoint_configs.get(&ep.id).is_some_and(|(_, prev)| prev != ep));
+            let edit_supported = self.dll.as_ref().is_some_and(|dll| dll.edit_proxy_config.is_some());
+            let can_hot_update = self.driver_running
+                && ports_unchanged
+                && !needs_udp_restart
+                && self.proxy_config_ids.len() + new_endpoint_count <= MAX_PROXY_CONFIGS
+                && (!existing_endpoint_changed || edit_supported);
+
+            if can_hot_update {
+                if let Some(dll) = &self.dll {
+                    unsafe { (dll.set_enabled)(0) };
+                }
+
+                for endpoint in &request.endpoints {
+                    if let Err(error) = self.upsert_endpoint(endpoint) {
+                        self.last_error = Some(error.to_string());
+                        if self.enabled
+                            && let Some(dll) = &self.dll
+                        {
+                            unsafe { (dll.set_enabled)(1) };
+                        }
+                        return Err(error);
+                    }
+                }
+
                 self.clear_rules();
                 if let Err(error) = self.install_rules(&active_user_rules) {
+                    self.applied_rules.clear();
+                    self.enabled = false;
                     self.last_error = Some(error.to_string());
                     return Err(error);
                 }
+
                 if let Some(dll) = &self.dll {
-                    unsafe { (dll.set_enabled)(1) };
+                    unsafe {
+                        (dll.set_traffic_logging_enabled)(1);
+                        (dll.set_enabled)(1);
+                    }
                 }
+                self.applied_endpoints = request.endpoints;
                 self.applied_rules = active_user_rules;
                 self.enabled = true;
                 self.last_error = None;
                 info!(
-                    "ProxyBridge rules hot-reloaded ({} endpoints, {} rules, relay TCP:{}/UDP:{})",
+                    "ProxyBridge hot-reloaded without driver restart ({} endpoints, {} rules, relay TCP:{}/UDP:{})",
                     self.applied_endpoints.len(),
                     self.applied_rules.len(),
                     relay_tcp_port,
@@ -519,7 +680,7 @@ mod platform {
                 return Ok(self.status_snapshot());
             }
 
-            // Full reconfigure: stop WinDivert, validate/apply relay ports, rebuild endpoints & rules, and start.
+            // Cold start or full reconfigure (relay ports changed, UDP relay newly required, or endpoint slots full).
             self.stop_engine();
 
             if let Err(error) = Self::check_relay_ports_free(relay_tcp_port, relay_udp_port) {
@@ -552,42 +713,11 @@ mod platform {
             }
 
             for endpoint in &request.endpoints {
-                if endpoint.port == 0 || endpoint.host.trim().is_empty() {
-                    bail!("invalid proxy endpoint '{}': empty host or port 0", endpoint.id);
-                }
-                let proxy_type = match endpoint.proxy_type.to_ascii_lowercase().as_str() {
-                    "http" => PROXY_TYPE_HTTP,
-                    "socks5" | "socks" => PROXY_TYPE_SOCKS5,
-                    other => bail!("unsupported proxy_type '{other}' for endpoint '{}'", endpoint.id),
-                };
-                let host_c = to_cstring(endpoint.host.trim(), "endpoint host")?;
-                let user_c = optional_cstring(endpoint.username.as_deref(), "endpoint username")?;
-                let pass_c = optional_cstring(endpoint.password.as_deref(), "endpoint password")?;
-
-                let dll = self.dll.as_ref().context("ProxyBridge DLL is not loaded")?;
-                let config_id = unsafe {
-                    (dll.add_proxy_config)(
-                        proxy_type,
-                        host_c.as_ptr(),
-                        endpoint.port,
-                        user_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                        pass_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                        if endpoint.send_domain_to_proxy { 1 } else { 0 },
-                    )
-                };
-                if config_id == 0 {
+                if let Err(error) = self.upsert_endpoint(endpoint) {
                     self.clear_endpoints();
-                    let err = anyhow!(
-                        "ProxyBridge_AddProxyConfig failed for '{}' ({}:{})",
-                        endpoint.id,
-                        endpoint.host,
-                        endpoint.port
-                    );
-                    self.last_error = Some(err.to_string());
-                    return Err(err);
+                    self.last_error = Some(error.to_string());
+                    return Err(error);
                 }
-                self.proxy_config_ids.push(config_id);
-                self.endpoint_ids.insert(endpoint.id.clone(), config_id);
             }
 
             if let Err(error) = self.install_rules(&active_user_rules) {
@@ -622,8 +752,9 @@ mod platform {
                 return Err(err);
             }
 
-            self.running = true;
+            self.driver_running = true;
             self.enabled = true;
+            self.udp_relay_started = has_socks5;
             self.applied_endpoints = request.endpoints;
             self.applied_rules = active_user_rules;
             self.applied_relay_tcp_port = relay_tcp_port;
@@ -643,10 +774,10 @@ mod platform {
             let available = self.dll.is_some() || dll_path().is_ok_and(|path| path.is_file());
             AppProxyStatus {
                 available,
-                running: self.running,
+                running: self.driver_running && self.enabled,
                 enabled: self.enabled,
-                active_endpoints: self.applied_endpoints.len(),
-                active_rules: self.applied_rules.len(),
+                active_endpoints: if self.enabled { self.applied_endpoints.len() } else { 0 },
+                active_rules: if self.enabled { self.applied_rules.len() } else { 0 },
                 relay_tcp_port: self.applied_relay_tcp_port,
                 relay_udp_port: self.applied_relay_udp_port,
                 last_error: self.last_error.clone(),
@@ -654,7 +785,7 @@ mod platform {
         }
 
         fn flows(&self) -> Vec<AppProxyFlow> {
-            if !self.running {
+            if !self.driver_running || !self.enabled {
                 return Vec::new();
             }
             let Some(dll) = &self.dll else {
@@ -741,6 +872,8 @@ mod platform {
             enabled: false,
             active_endpoints: 0,
             active_rules: 0,
+            relay_tcp_port: DEFAULT_APP_PROXY_RELAY_TCP_PORT,
+            relay_udp_port: DEFAULT_APP_PROXY_RELAY_UDP_PORT,
             last_error: Some("App Proxy (ProxyBridge) is only supported on Windows".to_owned()),
         }
     }
